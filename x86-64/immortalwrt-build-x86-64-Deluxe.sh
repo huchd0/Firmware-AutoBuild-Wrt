@@ -406,6 +406,9 @@ PKG_CORE=(
     "luci-i18n-base-zh-cn"             # 基础系统界面的中文语言包
     "luci-i18n-firewall-zh-cn"         # 防火墙界面的中文语言包
     "luci-i18n-package-manager-zh-cn"  # 软件包管理（系统-软件包）的中文语言包
+    "luci-app-syncdial"                # 多拨助手界面
+    "luci-i18n-mwan3-zh-cn"            # 负载均衡界面
+    
 )
 
 # --- 2. 磁盘、文件系统与 USB 扩展 ---
