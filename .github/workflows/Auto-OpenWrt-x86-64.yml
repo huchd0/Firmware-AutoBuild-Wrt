@@ -17,9 +17,9 @@ on:
           - '24.10.7'
           - '23.05.6'
       profile:
-        description: 'RootFS 分区大小 (单位: MB，建议 <=2048 防 Killed)'
+        description: 'RootFS 分区大小 (单位: MB)'
         required: true
-        default: '1024'
+        default: '10240'
         type: string
       custom_ip:
         description: '路由器管理地址 (仅填IP，无需加掩码)'
@@ -46,10 +46,7 @@ jobs:
           IP="${{ inputs.custom_ip }}"
           SIZE="${{ inputs.profile }}"
           [ -z "$IP" ] && IP="192.168.100.1"
-          echo "$SIZE" | grep -qE '^[0-9]+$' || SIZE="1024"
-          if [ "$SIZE" -gt 4096 ]; then
-            echo "⚠️ 提示: ROOTFS_SIZE=${SIZE}MB 在托管 Runner 上极易触发 Killed，建议改用 1024/2048 并在首启挂载大分区。"
-          fi
+          echo "$SIZE" | grep -qE '^[0-9]+$' || SIZE="10240"
           echo "MANAGEMENT_IP=$IP" >> "$GITHUB_ENV"
           echo "ROOTFS_SIZE=$SIZE" >> "$GITHUB_ENV"
 
@@ -86,8 +83,6 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$EVENT_NAME" == "workflow_dispatch" ]; then
-            echo "▶️ 状态: 手动触发模式！强制执行编译。"
-            echo "**▶️ 运行状态:** 手动触发，强制执行编译任务。" >> "$GITHUB_STEP_SUMMARY"
             echo "SHOULD_BUILD=true" >> "$GITHUB_OUTPUT"
             if [ -z "$INPUT_VER" ] || [ "$INPUT_VER" == "latest" ]; then
               echo "OWRT_VERSION=$OFFICIAL_LATEST" >> "$GITHUB_ENV"
@@ -96,53 +91,71 @@ jobs:
             fi
           else
             if [ -n "$OFFICIAL_LATEST" ] && [ "$OFFICIAL_LATEST" != "$MY_LATEST" ]; then
-              echo "🚀 状态: 已更新发布 ($MY_LATEST -> $OFFICIAL_LATEST)"
-              echo "**🚀 运行状态:** 发现新版本 (\`$MY_LATEST\` ➔ \`$OFFICIAL_LATEST\`)，已启动更新编译！" >> "$GITHUB_STEP_SUMMARY"
               echo "SHOULD_BUILD=true" >> "$GITHUB_OUTPUT"
               echo "OWRT_VERSION=$OFFICIAL_LATEST" >> "$GITHUB_ENV"
             else
-              echo "✅ 状态: 版本一致，无需更新。任务终止。"
-              echo "**✅ 运行状态:** 版本一致，无需更新。任务自动终止。" >> "$GITHUB_STEP_SUMMARY"
               echo "SHOULD_BUILD=false" >> "$GITHUB_OUTPUT"
             fi
           fi
 
-      - name: 🧹 释放 Runner 磁盘空间
+      - name: 准备脚本与输出目录
         if: steps.check_version.outputs.SHOULD_BUILD == 'true'
         run: |
-          df -h
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
-          df -h
+          sed -i 's/\r$//' Auto-OpenWrt-build-x86-64.sh
+          chmod +x Auto-OpenWrt-build-x86-64.sh
+          mkdir -p "${{ github.workspace }}/imagebuilder/output-firmware"
 
-      - name: 安装编译依赖
-        if: steps.check_version.outputs.SHOULD_BUILD == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential libncurses-dev zlib1g-dev gawk git gettext libssl-dev xsltproc rsync wget unzip bzip2 patch python3 findutils zstd jq
-
-      - name: 下载并解压 ImageBuilder
-        if: steps.check_version.outputs.SHOULD_BUILD == 'true'
-        run: |
-          ARCHIVE="openwrt-imagebuilder-${{ env.OWRT_VERSION }}-x86-64.Linux-x86_64.tar.zst"
-          URL="https://downloads.openwrt.org/releases/${{ env.OWRT_VERSION }}/targets/x86/64/${ARCHIVE}"
-          wget --tries=3 --timeout=60 -nv "$URL"
-          tar -I zstd -xf "$ARCHIVE"
-          mv "openwrt-imagebuilder-${{ env.OWRT_VERSION }}-x86-64.Linux-x86_64" imagebuilder
-          rm -f "$ARCHIVE"
-
-      - name: 运行编译脚本
+      - name: 容器化运行 ImageBuilder（失败自动回退本地解压）
         if: steps.check_version.outputs.SHOULD_BUILD == 'true'
         env:
           ROOTFS_SIZE: ${{ env.ROOTFS_SIZE }}
           MANAGEMENT_IP: ${{ env.MANAGEMENT_IP }}
           OWRT_VERSION: ${{ env.OWRT_VERSION }}
         run: |
-          sed -i 's/\r$//' Auto-OpenWrt-build-x86-64.sh
-          chmod +x Auto-OpenWrt-build-x86-64.sh
-          cp Auto-OpenWrt-build-x86-64.sh imagebuilder/
-          cd imagebuilder
-          ./Auto-OpenWrt-build-x86-64.sh
+          VER="${OWRT_VERSION}"
+          MAJOR_MINOR=$(echo "$VER" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')
+          OUT_DIR="${{ github.workspace }}/imagebuilder/output-firmware"
+
+          DOCKER_OK=0
+          for TAG in "x86-64-openwrt-${VER}" "x86-64-openwrt-${MAJOR_MINOR}"; do
+            IMG="ghcr.io/openwrt/imagebuilder:${TAG}"
+            echo "尝试拉取容器镜像: $IMG"
+            if docker pull "$IMG" >/dev/null 2>&1; then
+              echo "✅ 使用容器镜像: $IMG"
+              docker run --rm -i \
+                --user root \
+                -v "${{ github.workspace }}/Auto-OpenWrt-build-x86-64.sh:/work/Auto-OpenWrt-build-x86-64.sh:ro" \
+                -v "$OUT_DIR:/work/output-firmware" \
+                -e ROOTFS_SIZE \
+                -e MANAGEMENT_IP \
+                -e OWRT_VERSION \
+                "$IMG" \
+                /bin/bash -lc '
+                  set -e
+                  [ -f ./setup.sh ] && ./setup.sh
+                  cp /work/Auto-OpenWrt-build-x86-64.sh ./Auto-OpenWrt-build-x86-64.sh
+                  chmod +x ./Auto-OpenWrt-build-x86-64.sh
+                  ./Auto-OpenWrt-build-x86-64.sh
+                  mkdir -p /work/output-firmware
+                  cp -rf ./output-firmware/* /work/output-firmware/ 2>/dev/null || true
+                '
+              DOCKER_OK=1
+              break
+            fi
+          done
+
+          if [ "$DOCKER_OK" -eq 0 ]; then
+            echo "⚠️ 未找到匹配容器 tag，回退到宿主机下载解压 ImageBuilder"
+            sudo apt-get update
+            sudo apt-get install -y build-essential libncurses-dev zlib1g-dev gawk git gettext libssl-dev xsltproc rsync wget unzip bzip2 patch python3 findutils zstd jq
+            ARCHIVE="openwrt-imagebuilder-${VER}-x86-64.Linux-x86_64.tar.zst"
+            wget -q "https://downloads.openwrt.org/releases/${VER}/targets/x86/64/${ARCHIVE}"
+            tar -I zstd -xf "$ARCHIVE"
+            mv "openwrt-imagebuilder-${VER}-x86-64.Linux-x86_64" imagebuilder
+            rm -f "$ARCHIVE"
+            cp Auto-OpenWrt-build-x86-64.sh imagebuilder/
+            (cd imagebuilder && ./Auto-OpenWrt-build-x86-64.sh)
+          fi
 
       - name: 生成发布时间变量
         if: steps.check_version.outputs.SHOULD_BUILD == 'true'
