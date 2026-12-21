@@ -22,7 +22,7 @@ on:
       profile:
         description: 'RootFS 分区大小 (单位: MB)'
         required: true
-        default: '10240'
+        default: '8192'
         type: string
       custom_ip:
         description: '路由器管理地址 (仅填IP，无需加掩码)'
