@@ -2,6 +2,9 @@ name: Auto-OpenWrt-x86_64-智能自动编译发布
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # 读取面板输入定时任务自动运行，自动降级使用后面默认值
+  MANAGEMENT_IP: ${{ inputs.custom_ip || '192.168.100.1' }}
+  ROOTFS_SIZE: ${{ inputs.profile || '10240' }}
 
 on:
   workflow_dispatch:
@@ -32,7 +35,7 @@ on:
 jobs:
   check_and_build:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    # 显式声明这两个权限
     permissions:
       actions: write
       contents: write
@@ -40,157 +43,118 @@ jobs:
       - name: Checkout 代码
         uses: actions/checkout@v4
 
-      - name: 归一化运行参数
-        id: normalize_params
-        run: |
-          IP="${{ inputs.custom_ip }}"
-          SIZE="${{ inputs.profile }}"
-          [ -z "$IP" ] && IP="192.168.100.1"
-          echo "$SIZE" | grep -qE '^[0-9]+$' || SIZE="10240"
-          echo "MANAGEMENT_IP=$IP" >> "$GITHUB_ENV"
-          echo "ROOTFS_SIZE=$SIZE" >> "$GITHUB_ENV"
-
       - name: 🔍 检测官方与本地版本是否一致
         id: check_version
         run: |
           INPUT_VER="${{ inputs.openwrt_version }}"
           EVENT_NAME="${{ github.event_name }}"
-
-          OFFICIAL_LATEST=$(curl -fsSL --retry 3 --max-time 30 https://downloads.openwrt.org/releases/ \
-            | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?' \
-            | sort -Vu | tail -n 1 || true)
-
-          MY_LATEST=$(curl -fsSL --retry 3 --max-time 30 \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            "https://api.github.com/repos/${{ github.repository }}/releases" \
-            | grep '"name":' | grep '每日检测' \
-            | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?' \
-            | sort -V | tail -n 1 || true)
+          
+          # 1. 抓取官方下载服务器的真实发版目录
+          OFFICIAL_LATEST=$(curl -sL https://downloads.openwrt.org/releases/ | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?' | sort -Vu | tail -n 1)
+          
+          # 2. 获取本地最后发布
+          MY_LATEST=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" "https://api.github.com/repos/${{ github.repository }}/releases" | grep '"name":' | grep '每日检测' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?' | sort -V | tail -n 1 || true)
           [ -z "$MY_LATEST" ] && MY_LATEST="0.0.0"
-
+          
+          # 控制台直观日志输出
           echo "========================================"
           echo "官方最新版本: $OFFICIAL_LATEST"
           echo "本地最后发布: $MY_LATEST"
           echo "========================================"
 
-          {
-            echo "### 🤖 固件版本检测摘要"
-            echo "| 检测项 | 版本号 |"
-            echo "| :--- | :--- |"
-            echo "| 🌐 **官方最新版本** | \`$OFFICIAL_LATEST\` |"
-            echo "| 🏠 **本地最后发布** | \`$MY_LATEST\` |"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
+          #  写入 GitHub Actions 首页摘要面板
+          echo "### 🤖 固件版本检测摘要" >> $GITHUB_STEP_SUMMARY
+          echo "| 检测项 | 版本号 |" >> $GITHUB_STEP_SUMMARY
+          echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🌐 **官方最新版本** | \`$OFFICIAL_LATEST\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🏠 **本地最后发布** | \`$MY_LATEST\` |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
 
+          # 3. 智能判断逻辑
           if [ "$EVENT_NAME" == "workflow_dispatch" ]; then
-            echo "SHOULD_BUILD=true" >> "$GITHUB_OUTPUT"
+            echo "▶️ 状态: 手动触发模式！强制执行编译。"
+            echo "**▶️ 运行状态:** 手动触发，强制执行编译任务。" >> $GITHUB_STEP_SUMMARY
+            echo "SHOULD_BUILD=true" >> $GITHUB_OUTPUT
             if [ -z "$INPUT_VER" ] || [ "$INPUT_VER" == "latest" ]; then
-              echo "OWRT_VERSION=$OFFICIAL_LATEST" >> "$GITHUB_ENV"
+              echo "OWRT_VERSION=$OFFICIAL_LATEST" >> $GITHUB_ENV
             else
-              echo "OWRT_VERSION=$INPUT_VER" >> "$GITHUB_ENV"
+              echo "OWRT_VERSION=$INPUT_VER" >> $GITHUB_ENV
             fi
           else
-            if [ -n "$OFFICIAL_LATEST" ] && [ "$OFFICIAL_LATEST" != "$MY_LATEST" ]; then
-              echo "SHOULD_BUILD=true" >> "$GITHUB_OUTPUT"
-              echo "OWRT_VERSION=$OFFICIAL_LATEST" >> "$GITHUB_ENV"
+            if [ "$OFFICIAL_LATEST" != "$MY_LATEST" ]; then
+              echo "🚀 状态: 已更新发布 ($MY_LATEST -> $OFFICIAL_LATEST)"
+              echo "**🚀 运行状态:** 发现新版本 (\`$MY_LATEST\` ➔ \`$OFFICIAL_LATEST\`)，已启动更新编译！" >> $GITHUB_STEP_SUMMARY
+              echo "SHOULD_BUILD=true" >> $GITHUB_OUTPUT
+              echo "OWRT_VERSION=$OFFICIAL_LATEST" >> $GITHUB_ENV
             else
-              echo "SHOULD_BUILD=false" >> "$GITHUB_OUTPUT"
+              echo "✅ 状态: 版本一致，无需更新。任务终止。"
+              echo "**✅ 运行状态:** 版本一致，无需更新。任务自动终止。" >> $GITHUB_STEP_SUMMARY
+              echo "SHOULD_BUILD=false" >> $GITHUB_OUTPUT
             fi
           fi
 
-      - name: 准备脚本与输出目录
+      - name: 安装编译依赖
         if: steps.check_version.outputs.SHOULD_BUILD == 'true'
         run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libncurses-dev zlib1g-dev gawk git gettext libssl-dev xsltproc rsync wget unzip bzip2 patch python3 findutils zstd
+
+      - name: 下载并解压 ImageBuilder
+        if: steps.check_version.outputs.SHOULD_BUILD == 'true'
+        run: |
+          wget -q https://downloads.openwrt.org/releases/${{ env.OWRT_VERSION }}/targets/x86/64/openwrt-imagebuilder-${{ env.OWRT_VERSION }}-x86-64.Linux-x86_64.tar.zst
+          tar -I zstd -xf openwrt-imagebuilder-${{ env.OWRT_VERSION }}-x86-64.Linux-x86_64.tar.zst
+          mv openwrt-imagebuilder-${{ env.OWRT_VERSION }}-x86-64.Linux-x86_64 imagebuilder
+
+      - name: 运行编译脚本
+        if: steps.check_version.outputs.SHOULD_BUILD == 'true'
+        run: |
+          # 删除 Windows 换行符
           sed -i 's/\r$//' Auto-OpenWrt-build-x86-64.sh
+          
           chmod +x Auto-OpenWrt-build-x86-64.sh
-          mkdir -p "${{ github.workspace }}/imagebuilder/output-firmware"
-
-      - name: 容器化运行 ImageBuilder（失败自动回退本地解压）
-        if: steps.check_version.outputs.SHOULD_BUILD == 'true'
-        env:
-          ROOTFS_SIZE: ${{ env.ROOTFS_SIZE }}
-          MANAGEMENT_IP: ${{ env.MANAGEMENT_IP }}
-          OWRT_VERSION: ${{ env.OWRT_VERSION }}
-        run: |
-          VER="${OWRT_VERSION}"
-          MAJOR_MINOR=$(echo "$VER" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')
-          OUT_DIR="${{ github.workspace }}/imagebuilder/output-firmware"
-
-          DOCKER_OK=0
-          for TAG in "x86-64-openwrt-${VER}" "x86-64-openwrt-${MAJOR_MINOR}"; do
-            IMG="ghcr.io/openwrt/imagebuilder:${TAG}"
-            echo "尝试拉取容器镜像: $IMG"
-            if docker pull "$IMG" >/dev/null 2>&1; then
-              echo "✅ 使用容器镜像: $IMG"
-              docker run --rm -i \
-                --user root \
-                -v "${{ github.workspace }}/Auto-OpenWrt-build-x86-64.sh:/work/Auto-OpenWrt-build-x86-64.sh:ro" \
-                -v "$OUT_DIR:/work/output-firmware" \
-                -e ROOTFS_SIZE \
-                -e MANAGEMENT_IP \
-                -e OWRT_VERSION \
-                "$IMG" \
-                /bin/bash -lc '
-                  set -e
-                  [ -f ./setup.sh ] && ./setup.sh
-                  cp /work/Auto-OpenWrt-build-x86-64.sh ./Auto-OpenWrt-build-x86-64.sh
-                  chmod +x ./Auto-OpenWrt-build-x86-64.sh
-                  ./Auto-OpenWrt-build-x86-64.sh
-                  mkdir -p /work/output-firmware
-                  cp -rf ./output-firmware/* /work/output-firmware/ 2>/dev/null || true
-                '
-              DOCKER_OK=1
-              break
-            fi
-          done
-
-          if [ "$DOCKER_OK" -eq 0 ]; then
-            echo "⚠️ 未找到匹配容器 tag，回退到宿主机下载解压 ImageBuilder"
-            sudo apt-get update
-            sudo apt-get install -y build-essential libncurses-dev zlib1g-dev gawk git gettext libssl-dev xsltproc rsync wget unzip bzip2 patch python3 findutils zstd jq
-            ARCHIVE="openwrt-imagebuilder-${VER}-x86-64.Linux-x86_64.tar.zst"
-            wget -q "https://downloads.openwrt.org/releases/${VER}/targets/x86/64/${ARCHIVE}"
-            tar -I zstd -xf "$ARCHIVE"
-            mv "openwrt-imagebuilder-${VER}-x86-64.Linux-x86_64" imagebuilder
-            rm -f "$ARCHIVE"
-            cp Auto-OpenWrt-build-x86-64.sh imagebuilder/
-            (cd imagebuilder && ./Auto-OpenWrt-build-x86-64.sh)
-          fi
+          cp Auto-OpenWrt-build-x86-64.sh imagebuilder/
+          cd imagebuilder
+          
+          # 双重防护
+          sed -i 's/\r$//' Auto-OpenWrt-build-x86-64.sh
+          
+          ./Auto-OpenWrt-build-x86-64.sh
 
       - name: 生成发布时间变量
         if: steps.check_version.outputs.SHOULD_BUILD == 'true'
-        run: echo "BUILD_TIME=$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_ENV"
+        run: echo "BUILD_TIME=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_ENV
 
       - name: 📏 获取固件实际大小
         if: steps.check_version.outputs.SHOULD_BUILD == 'true'
         run: |
-          FIRMWARE_SIZE=$(find imagebuilder/output-firmware/ -type f \( -name "*.img" -o -name "*.img.gz" \) -exec du -sh {} + 2>/dev/null | sort -hr | head -n 1 | awk '{print $1}')
+          # 查找生成的 img 或 img.gz 文件，取体积最大的那个计算大小
+          FIRMWARE_SIZE=$(find imagebuilder/output-firmware/ -type f \( -name "*.img" -o -name "*.img.gz" \) -exec du -sh {} + | sort -hr | head -n 1 | awk '{print $1}')
+          
           if [ -z "$FIRMWARE_SIZE" ]; then
-            FIRMWARE_SIZE=$(du -sh imagebuilder/output-firmware/ 2>/dev/null | awk '{print $1}')
+            FIRMWARE_SIZE=$(du -sh imagebuilder/output-firmware/ | awk '{print $1}')
           fi
-          echo "FIRMWARE_SIZE=$FIRMWARE_SIZE" >> "$GITHUB_ENV"
+          
+          echo "FIRMWARE_SIZE=$FIRMWARE_SIZE" >> $GITHUB_ENV
           echo "检测到固件实际大小为: $FIRMWARE_SIZE"
-
-          {
-            echo "### 🎉 编译成功"
-            echo "- **固件体积:** \`${FIRMWARE_SIZE}\`"
-            echo "- **下载地址:** [👉 点击此处前往 Releases 页面下载固件](https://github.com/${{ github.repository }}/releases/tag/OpenWrt-Latest)"
-            echo ""
-            echo "---"
-          } >> "$GITHUB_STEP_SUMMARY"
+          
+          # 写入带超链接的摘要
+          echo "### 🎉 编译成功" >> $GITHUB_STEP_SUMMARY
+          echo "- **固件体积:** \`${FIRMWARE_SIZE}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **下载地址:** [👉 点击此处前往 Releases 页面下载固件](https://github.com/${{ github.repository }}/releases/tag/OpenWrt-Latest)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "---" >> $GITHUB_STEP_SUMMARY
 
       - name: 🗑️ 清理旧的同名 Release
         if: steps.check_version.outputs.SHOULD_BUILD == 'true'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete OpenWrt-Latest -y --cleanup-tag || true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: 🚀 自动发布到 Releases
         if: steps.check_version.outputs.SHOULD_BUILD == 'true'
         uses: softprops/action-gh-release@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: OpenWrt-Latest
           name: OpenWrt ${{ env.OWRT_VERSION }} 每日检测-有新版本则自动更新
@@ -205,12 +169,12 @@ jobs:
             - **硬盘挂载**: 智能抓取 sda3 或 nvme0n1p3 动态绑定
             - **固件体积**: `${{ env.FIRMWARE_SIZE }}`
 
+      # 清理步骤
       - name: 🧹 智能清理冗余运行记录
         if: always()
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo ">>> 1. 清理所有失败的运行记录 <<<"
+          # 查找并删除所有红色的失败记录，保持列表整洁
           FAILED_RUNS=$(gh run list --workflow "${{ github.workflow }}" --status failure --limit 50 --json databaseId | jq -r '.[].databaseId')
           if [ -n "$FAILED_RUNS" ]; then
             for run_id in $FAILED_RUNS; do
@@ -223,7 +187,10 @@ jobs:
 
           echo ">>> 2. 清理多余的“无需更新”记录 <<<"
           gh run list --workflow "${{ github.workflow }}" --status success --limit 100 --json databaseId,createdAt,updatedAt > runs.json
+
+          # 提取运行时间小于 180 秒 (3分钟) 的跳过记录，保留最近 2 个，其余删除
           TO_DELETE=$(jq -r '[.[] | select((.updatedAt | fromdateiso8601) - (.createdAt | fromdateiso8601) < 180)] | .[2:] | .[].databaseId' runs.json)
+          
           if [ -n "$TO_DELETE" ]; then
             for run_id in $TO_DELETE; do
               echo "🗑️ 正在删除跳过的旧记录 ID: $run_id"
@@ -233,3 +200,5 @@ jobs:
           else
             echo "✅ 目前没有多余的旧记录需要清理。"
           fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
