@@ -317,7 +317,6 @@ declare -a PKG_LIST=(
     "wpad-openssl"                      # [安装] 完整版 WPA3 认证
     "kmod-mt7925e"                      # MT7925 PCIe 驱动
     "kmod-mt7925-firmware"              # MT7925 固件支持
-    "kmod-btusb"                        # 蓝牙 USB 底层驱动
     "bluez-daemon"                      # 蓝牙协议栈守护
     "kmod-input-uinput"                 # 蓝牙输入设备驱动
 )
